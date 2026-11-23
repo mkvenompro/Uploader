@@ -1,0 +1,174 @@
+
+name: Download OTA & Upload to GoFile
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: "Direct OTA download URL"
+        required: true
+        type: string
+
+      file_name:
+        description: "Output filename (optional)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ota-to-gofile
+  cancel-in-progress: false
+
+jobs:
+  download-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Prepare environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 jq
+
+      - name: Prepare filename
+        id: prepare
+        env:
+          URL: ${{ inputs.ota_url }}
+          CUSTOM_NAME: ${{ inputs.file_name }}
+        run: |
+          if [ -n "$CUSTOM_NAME" ]; then
+            NAME="$CUSTOM_NAME"
+          else
+            NAME=$(python3 -c \
+              'import sys,urllib.parse,os; print(os.path.basename(urllib.parse.urlparse(sys.argv[1]).path) or "ota.zip")' \
+              "$URL")
+          fi
+
+          echo "filename=$NAME" >> "$GITHUB_OUTPUT"
+          echo "Filename: $NAME"
+
+      - name: Download OTA
+        env:
+          URL: ${{ inputs.ota_url }}
+          NAME: ${{ steps.prepare.outputs.filename }}
+        run: |
+          mkdir -p downloads
+
+          echo "Starting OTA download..."
+
+          aria2c \
+            --continue=true \
+            --max-tries=10 \
+            --retry-wait=15 \
+            --timeout=120 \
+            --connect-timeout=60 \
+            --file-allocation=none \
+            --summary-interval=30 \
+            --console-log-level=notice \
+            --auto-file-renaming=false \
+            -x 8 -s 8 -k 1M \
+            -d downloads \
+            -o "$NAME" \
+            "$URL"
+
+          FILE="downloads/$NAME"
+
+          test -s "$FILE"
+
+          echo "Download completed!"
+          ls -lh "$FILE"
+
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+
+      - name: Verify downloaded file
+        run: |
+          echo "========== FILE INFO =========="
+
+          stat "$FILE"
+          sha256sum "$FILE"
+
+          echo "========== FILE SIZE =========="
+
+          du -h "$FILE"
+
+      - name: Upload to GoFile
+        id: upload
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          echo "Starting GoFile upload..."
+
+          if [ -n "$GOFILE_TOKEN" ]; then
+            AUTH=(-H "Authorization: Bearer $GOFILE_TOKEN")
+          else
+            AUTH=()
+            echo "Using GoFile guest upload"
+          fi
+
+          for attempt in 1 2 3; do
+            echo "Upload attempt: $attempt"
+
+            if curl \
+              --fail-with-body \
+              --show-error \
+              --silent \
+              --retry 2 \
+              --retry-delay 10 \
+              --connect-timeout 60 \
+              --max-time 0 \
+              "${AUTH[@]}" \
+              -F "file=@$FILE;filename=$(basename "$FILE")" \
+              "https://upload.gofile.io/uploadfile" \
+              -o response.json; then
+              break
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "Upload failed after 3 attempts!"
+              exit 1
+            fi
+
+            sleep 20
+          done
+
+          echo "========== GOFILE RESPONSE =========="
+
+          jq . response.json
+
+          STATUS=$(jq -r '.status // empty' response.json)
+
+          if [ "$STATUS" != "ok" ]; then
+            echo "GoFile returned an error!"
+            exit 1
+          fi
+
+          DOWNLOAD_PAGE=$(jq -r '.data.downloadPage // empty' response.json)
+          FILE_ID=$(jq -r '.data.id // empty' response.json)
+
+          if [ -z "$DOWNLOAD_PAGE" ]; then
+            echo "Missing download page in response!"
+            exit 1
+          fi
+
+          echo "download_page=$DOWNLOAD_PAGE" >> "$GITHUB_OUTPUT"
+          echo "file_id=$FILE_ID" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## OTA Upload Completed"
+            echo ""
+            echo "- **File:** $(basename "$FILE")"
+            echo "- **Size:** $(du -h "$FILE" | cut -f1)"
+            echo "- **SHA256:** $(sha256sum "$FILE" | cut -d' ' -f1)"
+            echo "- **GoFile:** $DOWNLOAD_PAGE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Upload completed successfully!"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf downloads response.json
+          echo "Temporary files cleaned."
