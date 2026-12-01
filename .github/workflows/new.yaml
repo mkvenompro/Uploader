@@ -1,0 +1,79 @@
+name: Extract telephony-common.jar from GSI
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsi_url:
+        description: 'Direct link (img / img.xz / xz / gz / zip / 7z)'
+        required: true
+        type: string
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 xz-utils p7zip-full unzip file \
+            erofs-utils android-sdk-libsparse-utils
+
+      - name: Download GSI
+        run: |
+          mkdir -p work && cd work
+          aria2c -x16 -s16 -k1M --file-allocation=none \
+            -o gsi_download "${{ inputs.gsi_url }}"
+          ls -lh
+
+      - name: Unpack until raw image
+        working-directory: work
+        run: |
+          set -eu
+          f=gsi_download
+          for i in 1 2 3 4 5; do
+            t=$(file -b "$f")
+            echo "[$i] $f -> $t"
+            case "$t" in
+              *"XZ compressed"*)
+                mv "$f" "$f.xz"; xz -d -T0 "$f.xz" ;;
+              *"gzip compressed"*)
+                mv "$f" "$f.gz"; gzip -d "$f.gz" ;;
+              *"Zip archive"*|*"7-zip archive"*)
+                mkdir -p ex_$i
+                7z x -y -oex_$i "$f" >/dev/null
+                rm -f "$f"
+                f=$(find ex_$i -type f -printf '%s %p\n' | sort -nr | head -1 | cut -d' ' -f2-)
+                mv "$f" ./next_$i; f=next_$i ;;
+              *"Android sparse image"*)
+                simg2img "$f" "$f.raw"; rm -f "$f"; mv "$f.raw" "$f" ;;
+              *)
+                break ;;
+            esac
+          done
+          mv "$f" system.img
+          ls -lh system.img
+          file -s system.img || true
+
+      - name: Mount and extract telephony-common.jar
+        working-directory: work
+        run: |
+          set -eu
+          mkdir -p mnt out
+          if ! sudo mount -o loop,ro system.img mnt; then
+            echo "mount failed, trying fsck.erofs extract"
+            fsck.erofs --extract=mnt system.img
+          fi
+          sudo find mnt -name 'telephony-common.*' -print
+          J=$(sudo find mnt -name telephony-common.jar | head -1)
+          [ -n "$J" ] || { echo "telephony-common.jar not found"; exit 1; }
+          sudo cp "$J" out/telephony-common.jar
+          sudo chown $USER out/telephony-common.jar
+          sha256sum out/telephony-common.jar
+          ls -lh out
+          sudo umount mnt 2>/dev/null || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: telephony-common
+          path: work/out/telephony-common.jar
