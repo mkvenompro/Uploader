@@ -40,10 +40,12 @@ jobs:
           set -euo pipefail
           mkdir -p extract
           unzip -q "$ROM_FILE" -d extract
+          rm -f "$ROM_FILE"
           echo "=== top level ==="
           ls -lah extract | head -40
           echo "=== img files (depth<=3) ==="
-          find extract -maxdepth 3 -type f \( -name '*.img' -o -name 'super.img' \) | sort | head -60 || true
+          find extract -maxdepth 3 -type f -name '*.img' | sort | head -60 || true
+          df -h . || true
 
       - name: Install tools
         shell: bash
@@ -55,14 +57,28 @@ jobs:
           command -v lpunpack || echo "no lpunpack bin"
           python3 -c "import lpunpack; print('lpunpack module ok')" 2>/dev/null || echo "no lpunpack module"
 
-      - name: Extract images (super/erofs/full-port)
+      - name: Extract and inventory
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p tree super_parts
+          mkdir -p out/build_props tree super_parts
           shopt -s globstar nullglob
 
-          # find super.img anywhere
+          collect_img() {
+            local img="$1" name="$2"
+            local tdir="tree/$name"
+            rm -rf "$tdir"
+            mkdir -p "$tdir"
+            echo "extracting $img -> $tdir"
+            if fsck.erofs --extract="$tdir" "$img" >/tmp/erofs.log 2>&1; then
+              tail -1 /tmp/erofs.log || true
+            else
+              echo "WARN: fsck.erofs failed for $img"; tail -2 /tmp/erofs.log || true; rm -rf "$tdir"; return 0
+            fi
+            python3 .github/scripts/rom_collect.py collect "$tdir" "$name" out
+            rm -rf "$tdir"
+          }
+
           SUPER=""
           for cand in extract/super.img extract/**/super.img; do
             if [ -f "$cand" ]; then SUPER="$cand"; break; fi
@@ -70,178 +86,64 @@ jobs:
 
           if [ -n "$SUPER" ]; then
             echo "found super: $SUPER"
-            if command -v simg2img >/dev/null 2>&1; then
-              simg2img "$SUPER" super.raw.img
-            else
-              cp "$SUPER" super.raw.img
+            IS_SPARSE=0
+            if python3 -c "import sys; b=open(sys.argv[1],'rb').read(4); sys.exit(0 if b==b'\x3a\xff\x26\xed' else 1)" "$SUPER" 2>/dev/null; then
+              IS_SPARSE=1
+            fi
+            echo "sparse=$IS_SPARSE"
+            SUPER_RAW="$SUPER"
+            if [ "$IS_SPARSE" = "1" ]; then
+              simg2img "$SUPER" super.raw.img || { echo "simg2img failed"; exit 1; }
+              SUPER_RAW=super.raw.img
             fi
             if command -v lpunpack >/dev/null 2>&1; then
-              lpunpack super.raw.img super_parts
-            elif python3 -c "import lpunpack" >/dev/null 2>&1; then
-              python3 -m lpunpack super.raw.img super_parts
+              lpunpack "$SUPER_RAW" super_parts
             else
-              echo "ERROR: no lpunpack available"
-              exit 1
+              python3 -m lpunpack "$SUPER_RAW" super_parts
             fi
+            rm -f super.raw.img
             echo "=== super parts ==="
             ls -lh super_parts || true
+            df -h . || true
+
+            for img in super_parts/*.img; do
+              [ -e "$img" ] || continue
+              base=$(basename "$img" .img)
+              case "$base" in super|super_empty* ) rm -f "$img"; continue ;; esac
+              if fsck.erofs "$img" >/dev/null 2>&1; then
+                collect_img "$img" "$base"
+              else
+                echo "skip non-erofs super part: $img"
+              fi
+              rm -f "$img"
+              df -h . || true
+            done
           else
             echo "no super.img found"
           fi
 
-          extract_one() {
-            local img="$1"
-            local name="$2"
-            mkdir -p "tree/$name"
-            echo "extracting $img -> tree/$name"
-            fsck.erofs --extract="tree/$name" "$img" 2>&1 | tail -1 || echo "WARN: failed to extract $img"
-          }
-
-          # extract logical partitions from super
-          for img in super_parts/*.img; do
-            [ -e "$img" ] || continue
-            base=$(basename "$img" .img)
-            case "$base" in
-              super|super_empty* ) continue ;;
-            esac
-            extract_one "$img" "$base"
-          done
-
-          # extract direct partition images (*.img) found in zip (DSU/full-port style)
           for img in extract/*.img extract/**/*.img; do
             [ -e "$img" ] || continue
             base=$(basename "$img" .img)
-            case "$base" in
-              super|super.raw ) continue ;;
-            esac
-            # skip if same name already extracted from super
-            if [ -d "tree/$base" ] && [ "$(ls -A "tree/$base" 2>/dev/null)" ]; then
-              echo "skip $img (already extracted as $base)"
-              continue
+            case "$base" in super|super.raw ) continue ;; esac
+            if grep -q "^${base}	" out/_parts.txt 2>/dev/null; then
+              echo "skip $img (already collected $base)"; continue
             fi
-            # only try erofs images
             if fsck.erofs "$img" >/dev/null 2>&1; then
-              extract_one "$img" "$base"
+              collect_img "$img" "$base"
             else
               echo "skip non-erofs: $img"
             fi
           done
 
-          echo "=== tree top ==="
-          ls -lah tree | head -40 || true
-          echo "=== tree apk/prop counts ==="
-          find tree -type f -name '*.apk' | wc -l || true
-          find tree -type f -name 'build.prop' | wc -l || true
+          if [ ! -s out/_parts.txt ]; then
+            echo "no partition images collected; scanning extract/ as loose files"
+            python3 .github/scripts/rom_collect.py collect extract extract out
+          fi
 
-      - name: Generate app list and collect build.props
-        shell: bash
-        run: |
-          python3 - <<"PY"
-          import os, struct, zipfile, shutil
-
-          ROOTS = ["tree", "extract"]
-          OUT = "out"
-          os.makedirs(os.path.join(OUT, "build_props"), exist_ok=True)
-
-          def read_pool(d, off):
-              cnt, stylecnt, flags, sstart, styles = struct.unpack_from("<IIIII", d, off + 8)
-              utf8 = bool(flags & 0x100)
-              arr = off + 28
-              strings = []
-              for i in range(cnt):
-                  so, = struct.unpack_from("<I", d, arr + i * 4)
-                  q = off + sstart + so
-                  if utf8:
-                      n = d[q]; q += 1
-                      if n & 0x80: n = ((n & 0x7f) << 8) | d[q]; q += 1
-                      u = d[q]; q += 1
-                      if u & 0x80: u = ((u & 0x7f) << 8) | d[q]; q += 1
-                      strings.append(d[q:q + u].decode("utf-8", "replace"))
-                  else:
-                      n = struct.unpack_from("<H", d, q)[0]; q += 2
-                      if n & 0x8000:
-                          n = ((n & 0x7fff) << 16) | struct.unpack_from("<H", d, q)[0]
-                          q += 2
-                      strings.append(d[q:q + n * 2].decode("utf-16le", "replace"))
-              return strings
-
-          def manifest_package(data):
-              off = 8
-              strings = []
-              while off + 8 <= len(data):
-                  ctype, chs, cs = struct.unpack_from("<HHI", data, off)
-                  if ctype == 0x0001:
-                      strings = read_pool(data, off)
-                  elif ctype == 0x0102:
-                      ns, name = struct.unpack_from("<II", data, off + 16)
-                      astart, asize, acnt = struct.unpack_from("<HHH", data, off + 24)
-                      if name >= len(strings) or strings[name] != "manifest":
-                          return ""
-                      ap = off + 16 + astart
-                      for _ in range(acnt):
-                          ans, aname, raw = struct.unpack_from("<III", data, ap)
-                          if aname < len(strings) and strings[aname] == "package":
-                              typed = data[ap + 12:ap + 20]
-                              dt = typed[3]
-                              val = struct.unpack("<I", typed[4:8])[0]
-                              if dt == 0x03 and val < len(strings):
-                                  return strings[val]
-                              if raw < len(strings):
-                                  return strings[raw]
-                          ap += asize
-                      return ""
-                  off += cs
-              return ""
-
-          apps = []
-          props = []
-          seen_apk = set()
-          seen_prop = set()
-          for ROOT in ROOTS:
-              if not os.path.isdir(ROOT):
-                  continue
-              for dirpath, dirs, files in os.walk(ROOT):
-                  for fn in files:
-                      full = os.path.join(dirpath, fn)
-                      rel = os.path.relpath(full, ROOT)
-                      key = (ROOT, rel)
-                      if fn == "build.prop":
-                          if key in seen_prop: 
-                              continue
-                          seen_prop.add(key)
-                          props.append((ROOT, rel))
-                          dst = os.path.join(OUT, "build_props", ROOT, rel)
-                          os.makedirs(os.path.dirname(dst), exist_ok=True)
-                          shutil.copy2(full, dst)
-                      elif fn.endswith(".apk"):
-                          if key in seen_apk:
-                              continue
-                          seen_apk.add(key)
-                          pkg = ""
-                          try:
-                              with zipfile.ZipFile(full) as z:
-                                  if "AndroidManifest.xml" in z.namelist():
-                                      pkg = manifest_package(z.read("AndroidManifest.xml"))
-                          except Exception:
-                              pass
-                          apps.append((pkg or "(unknown)", ROOT, rel, os.path.getsize(full)))
-
-          apps.sort()
-          with open(os.path.join(OUT, "apps.txt"), "w") as f:
-              f.write("package\troot\tpartition\tpath\tsize_bytes\tsize_MiB\n")
-              for pkg, root, rel, size in apps:
-                  part = rel.split(os.sep)[0]
-                  f.write("%s\t%s\t%s\t%s\t%d\t%.2f\n" % (pkg, root, part, rel, size, size / 1048576.0))
-
-          with open(os.path.join(OUT, "summary.txt"), "w") as f:
-              f.write("APKs: %d\nbuild.prop files: %d\n" % (len(apps), len(props)))
-              roots = {}
-              for _, root, _, _ in apps:
-                  roots[root] = roots.get(root, 0) + 1
-              for k,v in sorted(roots.items()):
-                  f.write("APKs from %s: %d\n" % (k, v))
-          print("APKs: %d, build.prop: %d" % (len(apps), len(props)))
-          PY
+          python3 .github/scripts/rom_collect.py summary out
+          echo "=== done ==="
+          ls -lh out/ || true
 
       - name: Upload inventory
         uses: actions/upload-artifact@v4
