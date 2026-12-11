@@ -4,60 +4,125 @@ on:
   workflow_dispatch:
     inputs:
       rom_url:
-        description: "Direct URL to the ROM zip (full port tree or DSU .img files)"
+        description: Direct download URL to the ROM zip (DSU/full port/super)
         required: true
+        type: string
       rom_file:
-        description: "Filename to save the download as"
+        description: Output filename for the downloaded zip
         required: false
         default: rom.zip
-
-permissions:
-  contents: read
+        type: string
 
 jobs:
   inventory:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
       - name: Download ROM
-        run: curl -L --fail --retry 3 -o "${{ inputs.rom_file }}" "${{ inputs.rom_url }}"
+        shell: bash
+        env:
+          ROM_URL: ${{ inputs.rom_url }}
+          ROM_FILE: ${{ inputs.rom_file }}
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 -o "$ROM_FILE" "$ROM_URL"
+          ls -lh "$ROM_FILE"
 
       - name: Unpack ROM zip
+        shell: bash
+        env:
+          ROM_FILE: ${{ inputs.rom_file }}
         run: |
-          mkdir -p images
-          unzip -q "${{ inputs.rom_file }}" -d images
-          ls -lh images
-          if ls images/*.img >/dev/null 2>&1; then ROOT=tree; else ROOT=images; fi
-          echo "SCAN_ROOT=$ROOT" >> "$GITHUB_ENV"
-          echo "scan root: $ROOT"
+          set -euo pipefail
+          mkdir -p extract
+          unzip -q "$ROM_FILE" -d extract
+          echo "=== top level ==="
+          ls -lah extract | head -40
+          echo "=== img files (depth<=3) ==="
+          find extract -maxdepth 3 -type f \( -name '*.img' -o -name 'super.img' \) | sort | head -60 || true
 
       - name: Install erofs tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils
-
-      - name: Extract erofs images (DSU / super.img)
+        shell: bash
         run: |
-          mkdir -p tree super_parts
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils
+          simg2img --version 2>/dev/null || true
+          lpunpack --help >/dev/null 2>&1 && echo "lpunpack ok" || true
 
-          # super.img is not erofs: unpack its logical partitions first
-          if [ -f images/super.img ]; then
+      - name: Extract images (super/erofs/full-port)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tree super_parts
+          shopt -s globstar nullglob
+
+          # find super.img anywhere
+          SUPER=""
+          for cand in extract/super.img extract/**/super.img; do
+            if [ -f "$cand" ]; then SUPER="$cand"; break; fi
+          done
+
+          if [ -n "$SUPER" ]; then
+            echo "found super: $SUPER"
             if command -v simg2img >/dev/null 2>&1 && command -v lpunpack >/dev/null 2>&1; then
-              echo "unpacking super.img"
-              simg2img images/super.img images/super.raw.img
-              lpunpack images/super.raw.img super_parts
+              simg2img "$SUPER" super.raw.img
+              lpunpack super.raw.img super_parts
+              echo "=== super parts ==="
+              ls -lh super_parts || true
             else
               echo "WARNING: simg2img/lpunpack unavailable - super.img skipped"
             fi
+          else
+            echo "no super.img found"
           fi
 
+          extract_one() {
+            local img="$1"
+            local name="$2"
+            mkdir -p "tree/$name"
+            echo "extracting $img -> tree/$name"
+            fsck.erofs --extract="tree/$name" "$img" 2>&1 | tail -1 || echo "WARN: failed to extract $img"
+          }
+
+          # extract logical partitions from super
           for img in super_parts/*.img; do
             [ -e "$img" ] || continue
-            name=$(basename "$img" .img)
-            mkdir -p "tree/$name"
-            echo "extracting $name"
-            fsck.erofs --extract="tree/$name" "$img" || true
+            base=$(basename "$img" .img)
+            case "$base" in
+              super|super_empty* ) continue ;;
+            esac
+            extract_one "$img" "$base"
           done
+
+          # extract direct partition images (*.img) found in zip (DSU/full-port style)
+          for img in extract/*.img extract/**/*.img; do
+            [ -e "$img" ] || continue
+            base=$(basename "$img" .img)
+            case "$base" in
+              super|super.raw ) continue ;;
+            esac
+            # skip if same name already extracted from super
+            if [ -d "tree/$base" ] && [ "$(ls -A "tree/$base" 2>/dev/null)" ]; then
+              echo "skip $img (already extracted as $base)"
+              continue
+            fi
+            # only try erofs images
+            if fsck.erofs "$img" >/dev/null 2>&1; then
+              extract_one "$img" "$base"
+            else
+              echo "skip non-erofs: $img"
+            fi
+          done
+
+          echo "=== tree top ==="
+          ls -lah tree | head -40 || true
+          echo "=== tree apk/prop counts ==="
+          find tree -type f -name '*.apk' | wc -l || true
+          find tree -type f -name 'build.prop' | wc -l || true
 
       - name: Generate app list and collect build.props
         shell: bash
@@ -65,7 +130,7 @@ jobs:
           python3 - <<"PY"
           import os, struct, zipfile, shutil
 
-          ROOT = os.environ.get("SCAN_ROOT", "tree")
+          ROOTS = ["tree", "extract"]
           OUT = "out"
           os.makedirs(os.path.join(OUT, "build_props"), exist_ok=True)
 
@@ -121,34 +186,51 @@ jobs:
 
           apps = []
           props = []
-          for dirpath, dirs, files in os.walk(ROOT):
-              for fn in files:
-                  full = os.path.join(dirpath, fn)
-                  rel = os.path.relpath(full, ROOT)
-                  if fn == "build.prop":
-                      props.append(rel)
-                      dst = os.path.join(OUT, "build_props", rel)
-                      os.makedirs(os.path.dirname(dst), exist_ok=True)
-                      shutil.copy2(full, dst)
-                  elif fn.endswith(".apk"):
-                      pkg = ""
-                      try:
-                          with zipfile.ZipFile(full) as z:
-                              if "AndroidManifest.xml" in z.namelist():
-                                  pkg = manifest_package(z.read("AndroidManifest.xml"))
-                      except Exception:
-                          pass
-                      apps.append((pkg or "(unknown)", rel, os.path.getsize(full)))
+          seen_apk = set()
+          seen_prop = set()
+          for ROOT in ROOTS:
+              if not os.path.isdir(ROOT):
+                  continue
+              for dirpath, dirs, files in os.walk(ROOT):
+                  for fn in files:
+                      full = os.path.join(dirpath, fn)
+                      rel = os.path.relpath(full, ROOT)
+                      key = (ROOT, rel)
+                      if fn == "build.prop":
+                          if key in seen_prop: 
+                              continue
+                          seen_prop.add(key)
+                          props.append((ROOT, rel))
+                          dst = os.path.join(OUT, "build_props", ROOT, rel)
+                          os.makedirs(os.path.dirname(dst), exist_ok=True)
+                          shutil.copy2(full, dst)
+                      elif fn.endswith(".apk"):
+                          if key in seen_apk:
+                              continue
+                          seen_apk.add(key)
+                          pkg = ""
+                          try:
+                              with zipfile.ZipFile(full) as z:
+                                  if "AndroidManifest.xml" in z.namelist():
+                                      pkg = manifest_package(z.read("AndroidManifest.xml"))
+                          except Exception:
+                              pass
+                          apps.append((pkg or "(unknown)", ROOT, rel, os.path.getsize(full)))
 
           apps.sort()
           with open(os.path.join(OUT, "apps.txt"), "w") as f:
-              f.write("package\tpartition\tpath\tsize_bytes\tsize_MiB\n")
-              for pkg, rel, size in apps:
+              f.write("package\troot\tpartition\tpath\tsize_bytes\tsize_MiB\n")
+              for pkg, root, rel, size in apps:
                   part = rel.split(os.sep)[0]
-                  f.write("%s\t%s\t%s\t%d\t%.2f\n" % (pkg, part, rel, size, size / 1048576.0))
+                  f.write("%s\t%s\t%s\t%s\t%d\t%.2f\n" % (pkg, root, part, rel, size, size / 1048576.0))
 
           with open(os.path.join(OUT, "summary.txt"), "w") as f:
               f.write("APKs: %d\nbuild.prop files: %d\n" % (len(apps), len(props)))
+              roots = {}
+              for _, root, _, _ in apps:
+                  roots[root] = roots.get(root, 0) + 1
+              for k,v in sorted(roots.items()):
+                  f.write("APKs from %s: %d\n" % (k, v))
           print("APKs: %d, build.prop: %d" % (len(apps), len(props)))
           PY
 
