@@ -51,9 +51,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils
+          sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils erofsfuse fuse3 android-sdk-libsparse-utils
           curl -L --fail --retry 3 -o /tmp/lpunpack.py https://raw.githubusercontent.com/unix3dgforce/lpunpack/master/lpunpack.py
           command -v simg2img || echo "no simg2img"
+          command -v erofsfuse || echo "no erofsfuse"
           echo "lpunpack.py ready"
 
       - name: Extract and inventory
@@ -66,16 +67,29 @@ jobs:
           collect_img() {
             local img="$1" name="$2"
             local tdir="tree/$name"
-            rm -rf "$tdir"
-            mkdir -p "$tdir"
+            local mnt="mnt/$name"
+            rm -rf "$tdir" "$mnt"
+            mkdir -p "$tdir" "$mnt"
             echo "extracting $img -> $tdir"
-            if fsck.erofs --extract="$tdir" "$img" >/tmp/erofs.log 2>&1; then
-              tail -1 /tmp/erofs.log || true
+            if command -v erofsfuse >/dev/null 2>&1 && erofsfuse "$img" "$mnt" >/tmp/erofs.log 2>&1; then
+              echo "mounted via erofsfuse"
+              # copy only apks and build.prop
+              find "$mnt" -type f \( -name '*.apk' -o -name 'build.prop' \) -print0 | while IFS= read -r -d '' f; do
+                rel="${f#$mnt/}"
+                mkdir -p "$tdir/$(dirname "$rel")"
+                cp -f "$f" "$tdir/$rel" || true
+              done
+              fusermount -u "$mnt" 2>/dev/null || umount "$mnt" 2>/dev/null || true
             else
-              echo "WARN: fsck.erofs failed for $img"; tail -2 /tmp/erofs.log || true; rm -rf "$tdir"; return 0
+              # fallback: full extract
+              if fsck.erofs --extract="$tdir" "$img" >/tmp/erofs.log 2>&1; then
+                tail -1 /tmp/erofs.log || true
+              else
+                echo "WARN: fsck.erofs failed for $img"; tail -2 /tmp/erofs.log || true; rm -rf "$tdir" "$mnt"; return 0
+              fi
             fi
             python3 .github/scripts/rom_collect.py collect "$tdir" "$name" out
-            rm -rf "$tdir"
+            rm -rf "$tdir" "$mnt"
           }
 
           SUPER=""
