@@ -45,13 +45,15 @@ jobs:
           echo "=== img files (depth<=3) ==="
           find extract -maxdepth 3 -type f \( -name '*.img' -o -name 'super.img' \) | sort | head -60 || true
 
-      - name: Install erofs tools
+      - name: Install tools
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils
-          simg2img --version 2>/dev/null || true
-          lpunpack --help >/dev/null 2>&1 && echo "lpunpack ok" || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils python3-pip
+          pip3 install --no-cache-dir lpunpack >/tmp/pip-lpunpack.log 2>&1 || (cat /tmp/pip-lpunpack.log; true)
+          command -v simg2img || echo "no simg2img"
+          command -v lpunpack || echo "no lpunpack bin"
+          python3 -c "import lpunpack; print('lpunpack module ok')" 2>/dev/null || echo "no lpunpack module"
 
       - name: Extract images (super/erofs/full-port)
         shell: bash
@@ -68,14 +70,21 @@ jobs:
 
           if [ -n "$SUPER" ]; then
             echo "found super: $SUPER"
-            if command -v simg2img >/dev/null 2>&1 && command -v lpunpack >/dev/null 2>&1; then
+            if command -v simg2img >/dev/null 2>&1; then
               simg2img "$SUPER" super.raw.img
-              lpunpack super.raw.img super_parts
-              echo "=== super parts ==="
-              ls -lh super_parts || true
             else
-              echo "WARNING: simg2img/lpunpack unavailable - super.img skipped"
+              cp "$SUPER" super.raw.img
             fi
+            if command -v lpunpack >/dev/null 2>&1; then
+              lpunpack super.raw.img super_parts
+            elif python3 -m lpunpack --help >/dev/null 2>&1; then
+              python3 -m lpunpack super.raw.img super_parts
+            else
+              echo "ERROR: no lpunpack available"
+              exit 1
+            fi
+            echo "=== super parts ==="
+            ls -lh super_parts || true
           else
             echo "no super.img found"
           fi
