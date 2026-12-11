@@ -85,39 +85,67 @@ jobs:
 
           if [ -n "$SUPER" ]; then
             echo "found super: $SUPER"
+            mkdir -p direct_imgs
+            for img in extract/*.img extract/**/*.img; do
+              [ -e "$img" ] || continue
+              base=$(basename "$img")
+              [ "$base" = "super.img" ] && continue
+              cp "$img" "direct_imgs/$base" || true
+            done
+            mv "$SUPER" ./super_sparse.img
+            # free extracted zip contents (keep only moved super)
+            rm -rf extract
+            mkdir -p extract
+            df -h . || true
+
             IS_SPARSE=0
-            if python3 -c "import sys; b=open(sys.argv[1],'rb').read(4); sys.exit(0 if b==b'\x3a\xff\x26\xed' else 1)" "$SUPER" 2>/dev/null; then
+            if python3 -c "import sys; b=open(sys.argv[1],'rb').read(4); sys.exit(0 if b==b'\x3a\xff\x26\xed' else 1)" super_sparse.img 2>/dev/null; then
               IS_SPARSE=1
             fi
             echo "sparse=$IS_SPARSE"
-            SUPER_RAW="$SUPER"
+            SUPER_RAW=super_sparse.img
             if [ "$IS_SPARSE" = "1" ]; then
-              simg2img "$SUPER" super.raw.img || { echo "simg2img failed"; exit 1; }
+              simg2img super_sparse.img super.raw.img || { echo "simg2img failed"; exit 1; }
+              rm -f super_sparse.img
               SUPER_RAW=super.raw.img
             fi
-            python3 /tmp/lpunpack.py "$SUPER_RAW" super_parts
-            rm -f super.raw.img
-            echo "=== super parts ==="
-            ls -lh super_parts || true
             df -h . || true
 
-            for img in super_parts/*.img; do
-              [ -e "$img" ] || continue
-              base=$(basename "$img" .img)
-              case "$base" in super|super_empty* ) rm -f "$img"; continue ;; esac
-              if fsck.erofs "$img" >/dev/null 2>&1; then
-                collect_img "$img" "$base"
+            # get partition names from metadata
+            python3 /tmp/lpunpack.py --info --format json "$SUPER_RAW" > /tmp/lpinfo.json || true
+            python3 -c "import json; d=json.load(open('/tmp/lpinfo.json')); names=[p.get('name','') for p in d.get('partitions',[]) if isinstance(p,dict)]; open('/tmp/parts.txt','w').write('\n'.join(n for n in names if n)+'\n')" || true
+            echo "=== partitions ==="
+            cat /tmp/parts.txt || true
+
+            while IFS= read -r part; do
+              [ -n "$part" ] || continue
+              case "$part" in ERROR*|"") continue ;; esac
+              echo "--- unpack partition: $part ---"
+              rm -rf super_parts && mkdir -p super_parts
+              python3 /tmp/lpunpack.py -p "$part" "$SUPER_RAW" super_parts || { echo "WARN: lpunpack failed for $part"; continue; }
+              img="super_parts/${part}.img"
+              if [ -f "$img" ]; then
+                if fsck.erofs "$img" >/dev/null 2>&1; then
+                  collect_img "$img" "$part"
+                else
+                  echo "skip non-erofs super part: $img"
+                fi
+                rm -f "$img"
               else
-                echo "skip non-erofs super part: $img"
+                echo "no image produced for $part"
+                ls -la super_parts || true
               fi
-              rm -f "$img"
               df -h . || true
-            done
+            done < /tmp/parts.txt
+
+            rm -f "$SUPER_RAW" super_sparse.img
+            rm -rf super_parts
           else
             echo "no super.img found"
           fi
 
-          for img in extract/*.img extract/**/*.img; do
+          # also handle direct *.img partitions (non-super)
+          for img in direct_imgs/*.img extract/*.img extract/**/*.img; do
             [ -e "$img" ] || continue
             base=$(basename "$img" .img)
             case "$base" in super|super.raw ) continue ;; esac
