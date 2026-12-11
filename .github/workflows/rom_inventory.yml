@@ -1,0 +1,145 @@
+name: ROM inventory (apps + build.props)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: "Direct URL to the DSU zip (system/system_ext/product/vendor .img)"
+        required: true
+      rom_file:
+        description: "Filename to save the download as"
+        required: false
+        default: rom.zip
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ROM
+        run: curl -L --fail --retry 3 -o "${{ inputs.rom_file }}" "${{ inputs.rom_url }}"
+
+      - name: Unpack DSU zip
+        run: |
+          mkdir -p images
+          unzip -q "${{ inputs.rom_file }}" -d images
+          ls -lh images
+
+      - name: Install erofs tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq erofs-utils
+
+      - name: Extract erofs images
+        run: |
+          mkdir -p tree
+          for img in images/*.img; do
+            [ -e "$img" ] || continue
+            name=$(basename "$img" .img)
+            mkdir -p "tree/$name"
+            echo "extracting $name"
+            fsck.erofs --extract="tree/$name" "$img" || true
+          done
+
+      - name: Generate app list and collect build.props
+        shell: bash
+        run: |
+          python3 - <<"PY"
+          import os, struct, zipfile, shutil
+
+          ROOT = "tree"
+          OUT = "out"
+          os.makedirs(os.path.join(OUT, "build_props"), exist_ok=True)
+
+          def read_pool(d, off):
+              cnt, stylecnt, flags, sstart, styles = struct.unpack_from("<IIIII", d, off + 8)
+              utf8 = bool(flags & 0x100)
+              arr = off + 28
+              strings = []
+              for i in range(cnt):
+                  so, = struct.unpack_from("<I", d, arr + i * 4)
+                  q = off + sstart + so
+                  if utf8:
+                      n = d[q]; q += 1
+                      if n & 0x80: n = ((n & 0x7f) << 8) | d[q]; q += 1
+                      u = d[q]; q += 1
+                      if u & 0x80: u = ((u & 0x7f) << 8) | d[q]; q += 1
+                      strings.append(d[q:q + u].decode("utf-8", "replace"))
+                  else:
+                      n = struct.unpack_from("<H", d, q)[0]; q += 2
+                      if n & 0x8000:
+                          n = ((n & 0x7fff) << 16) | struct.unpack_from("<H", d, q)[0]
+                          q += 2
+                      strings.append(d[q:q + n * 2].decode("utf-16le", "replace"))
+              return strings
+
+          def manifest_package(data):
+              off = 8
+              strings = []
+              while off + 8 <= len(data):
+                  ctype, chs, cs = struct.unpack_from("<HHI", data, off)
+                  if ctype == 0x0001:
+                      strings = read_pool(data, off)
+                  elif ctype == 0x0102:
+                      ns, name = struct.unpack_from("<II", data, off + 16)
+                      astart, asize, acnt = struct.unpack_from("<HHH", data, off + 24)
+                      if name >= len(strings) or strings[name] != "manifest":
+                          return ""
+                      ap = off + 16 + astart
+                      for _ in range(acnt):
+                          ans, aname, raw = struct.unpack_from("<III", data, ap)
+                          if aname < len(strings) and strings[aname] == "package":
+                              typed = data[ap + 12:ap + 20]
+                              dt = typed[3]
+                              val = struct.unpack("<I", typed[4:8])[0]
+                              if dt == 0x03 and val < len(strings):
+                                  return strings[val]
+                              if raw < len(strings):
+                                  return strings[raw]
+                          ap += asize
+                      return ""
+                  off += cs
+              return ""
+
+          apps = []
+          props = []
+          for dirpath, dirs, files in os.walk(ROOT):
+              for fn in files:
+                  full = os.path.join(dirpath, fn)
+                  rel = os.path.relpath(full, ROOT)
+                  if fn == "build.prop":
+                      props.append(rel)
+                      dst = os.path.join(OUT, "build_props", rel)
+                      os.makedirs(os.path.dirname(dst), exist_ok=True)
+                      shutil.copy2(full, dst)
+                  elif fn.endswith(".apk"):
+                      pkg = ""
+                      try:
+                          with zipfile.ZipFile(full) as z:
+                              if "AndroidManifest.xml" in z.namelist():
+                                  pkg = manifest_package(z.read("AndroidManifest.xml"))
+                      except Exception:
+                          pass
+                      apps.append((pkg or "(unknown)", rel, os.path.getsize(full)))
+
+          apps.sort()
+          with open(os.path.join(OUT, "apps.txt"), "w") as f:
+              f.write("package\tpartition\tpath\tsize_bytes\tsize_MiB\n")
+              for pkg, rel, size in apps:
+                  part = rel.split(os.sep)[0]
+                  f.write("%s\t%s\t%s\t%d\t%.2f\n" % (pkg, part, rel, size, size / 1048576.0))
+
+          with open(os.path.join(OUT, "summary.txt"), "w") as f:
+              f.write("APKs: %d\nbuild.prop files: %d\n" % (len(apps), len(props)))
+          print("APKs: %d, build.prop: %d" % (len(apps), len(props)))
+          PY
+
+      - name: Upload inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: rom-inventory
+          path: out/
+          if-no-files-found: error
