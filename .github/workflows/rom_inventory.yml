@@ -95,11 +95,7 @@ jobs:
               simg2img "$SUPER" super.raw.img || { echo "simg2img failed"; exit 1; }
               SUPER_RAW=super.raw.img
             fi
-            if command -v lpunpack >/dev/null 2>&1; then
-              lpunpack "$SUPER_RAW" super_parts
-            else
-              python3 -m lpunpack "$SUPER_RAW" super_parts
-            fi
+            python3 /tmp/lpunpack.py "$SUPER_RAW" super_parts
             rm -f super.raw.img
             echo "=== super parts ==="
             ls -lh super_parts || true
